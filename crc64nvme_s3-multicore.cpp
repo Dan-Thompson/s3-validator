@@ -71,7 +71,11 @@ constexpr std::uint64_t kInit = 0xFFFFFFFFFFFFFFFFull;
 constexpr std::uint64_t kXorOut = 0xFFFFFFFFFFFFFFFFull;
 constexpr std::uint64_t kReflectedPoly = 0x9A6C9329AC4BC9B5ull;
 
+#ifdef __linux__
+constexpr std::size_t kReadBufferSize = 256ull << 10; // 256 KiB
+#else
 constexpr std::size_t kReadBufferSize = 1ull << 20; // 1 MiB
+#endif
 constexpr std::size_t kMinChunkSize   = 4ull << 20; // 4 MiB
 
 // Each slice advances a byte by one more position in the CRC. Keeping these
@@ -393,7 +397,7 @@ std::uint64_t combine(std::uint64_t crc1, std::uint64_t crc2, std::uint64_t len2
 
 #ifdef __linux__
 
-constexpr std::size_t kPipelineChunkSize = 1ull << 20; // 1 MiB
+constexpr std::size_t kRangeBufferSize = 128ull << 10; // 128 KiB per reader
 
 class FileDescriptor {
 public:
@@ -453,7 +457,8 @@ std::uint64_t hash_fd(int fd) {
 std::uint64_t hash_file_pipeline(int fd, std::uint64_t file_size, unsigned workers) {
     // One reader preserves sequential HDD access. Workers hash independent
     // chunks while the reader fills the next buffer, also overlapping SSD I/O.
-    // Hardware CRC needs few workers; small buffers keep cache handoffs cheap.
+    // Larger reads amortize handoffs with few workers; shrink deeper queues.
+    const std::size_t chunk_size = workers < 3 ? 1ull << 20 : 512ull << 10;
     struct Chunk {
         std::unique_ptr<std::uint8_t[]> data;
         std::size_t length = 0;
@@ -462,7 +467,7 @@ std::uint64_t hash_file_pipeline(int fd, std::uint64_t file_size, unsigned worke
     };
     std::vector<Chunk> slots(workers + 1);
     for (auto& slot : slots) {
-        slot.data.reset(new std::uint8_t[kPipelineChunkSize]);
+        slot.data.reset(new std::uint8_t[chunk_size]);
     }
 
     std::mutex mutex;
@@ -538,7 +543,7 @@ std::uint64_t hash_file_pipeline(int fd, std::uint64_t file_size, unsigned worke
             }
             auto& slot = slots[submitted % slots.size()];
             slot.length = static_cast<std::size_t>(
-                std::min<std::uint64_t>(remaining, kPipelineChunkSize));
+                std::min<std::uint64_t>(remaining, chunk_size));
             slot.done = false;
             read_exact(fd, slot.data.get(), slot.length);
             remaining -= slot.length;
@@ -589,39 +594,50 @@ bool prefer_parallel_reads(int fd, const struct stat& info) {
     return false;
 }
 
-std::uint64_t hash_file_ranges(int fd, std::uint64_t file_size, unsigned workers) {
-    const auto range_size = file_size / workers;
-    const auto extra = file_size % workers;
-    std::vector<std::uint64_t> crcs(workers);
+std::uint64_t hash_file_ranges(int fd, std::uint64_t file_size, unsigned max_workers) {
+    // Give faster cores more work, but keep result storage bounded by CPU count.
+    const auto chunks = 1 + (file_size - 1) / kMinChunkSize;
+    const auto workers = static_cast<unsigned>(std::min<std::uint64_t>(max_workers, chunks));
+    const auto ranges = static_cast<unsigned>(std::min<std::uint64_t>(workers * 16u, chunks));
+    const auto range_size = file_size / ranges;
+    const auto extra = file_size % ranges;
+    std::vector<std::uint64_t> crcs(ranges);
+    std::atomic<unsigned> next_range{0};
     std::vector<std::exception_ptr> errors(workers);
     std::atomic<bool> cancelled{false};
     auto worker = [&](unsigned index) {
         try {
-            auto offset = index * range_size + std::min<std::uint64_t>(index, extra);
-            auto remaining = range_size + (index < extra);
-            std::unique_ptr<std::uint8_t[]> buffer(new std::uint8_t[kReadBufferSize]);
-            Hasher hasher;
-            while (remaining != 0) {
-                if (cancelled.load(std::memory_order_relaxed)) {
+            std::unique_ptr<std::uint8_t[]> buffer(new std::uint8_t[kRangeBufferSize]);
+            for (;;) {
+                const auto range = next_range.fetch_add(1, std::memory_order_relaxed);
+                if (range >= ranges) {
                     return;
                 }
-                const auto want = static_cast<std::size_t>(
-                    std::min<std::uint64_t>(remaining, kReadBufferSize));
-                const auto count = ::pread(fd, buffer.get(), want, static_cast<off_t>(offset));
-                if (count < 0) {
-                    if (errno == EINTR) {
-                        continue;
+                auto offset = range * range_size + std::min<std::uint64_t>(range, extra);
+                auto remaining = range_size + (range < extra);
+                Hasher hasher;
+                while (remaining != 0) {
+                    if (cancelled.load(std::memory_order_relaxed)) {
+                        return;
                     }
-                    throw std::system_error(errno, std::generic_category(), "Failed to read input");
+                    const auto want = static_cast<std::size_t>(
+                        std::min<std::uint64_t>(remaining, kRangeBufferSize));
+                    const auto count = ::pread(fd, buffer.get(), want, static_cast<off_t>(offset));
+                    if (count < 0) {
+                        if (errno == EINTR) {
+                            continue;
+                        }
+                        throw std::system_error(errno, std::generic_category(), "Failed to read input");
+                    }
+                    if (count == 0) {
+                        throw std::runtime_error("Unexpected end of file while reading input file");
+                    }
+                    hasher.update(buffer.get(), static_cast<std::size_t>(count));
+                    offset += static_cast<std::uint64_t>(count);
+                    remaining -= static_cast<std::uint64_t>(count);
                 }
-                if (count == 0) {
-                    throw std::runtime_error("Unexpected end of file while reading input file");
-                }
-                hasher.update(buffer.get(), static_cast<std::size_t>(count));
-                offset += static_cast<std::uint64_t>(count);
-                remaining -= static_cast<std::uint64_t>(count);
+                crcs[range] = hasher.digest();
             }
-            crcs[index] = hasher.digest();
         } catch (...) {
             errors[index] = std::current_exception();
             cancelled.store(true, std::memory_order_relaxed);
@@ -650,7 +666,7 @@ std::uint64_t hash_file_ranges(int fd, std::uint64_t file_size, unsigned workers
         }
     }
     auto crc = crcs[0];
-    for (unsigned i = 1; i < workers; ++i) {
+    for (unsigned i = 1; i < ranges; ++i) {
         crc = combine(crc, crcs[i], range_size + (i < extra));
     }
     return crc;
@@ -674,19 +690,14 @@ std::uint64_t hash_file_parallel(const std::string& path) {
     if (file_size == 0) {
         return 0;
     }
-    const auto cpus = available_cpus();
-    if (file_size > kMinChunkSize && cpus > 1) {
-        if (prefer_parallel_reads(file.get(), info)) {
-            const auto ranges = 1 + (file_size - 1) / kMinChunkSize;
-            const auto workers = static_cast<unsigned>(
-                std::min<std::uint64_t>(std::min(cpus, 32u), ranges));
-            return hash_file_ranges(file.get(), file_size, workers);
-        }
+    const auto cpus = file_size > kMinChunkSize ? available_cpus() : 1u;
+    if (cpus > 1 && prefer_parallel_reads(file.get(), info)) {
+        return hash_file_ranges(file.get(), file_size, std::min(cpus, 32u));
     }
     // Advisory only: unsupported filesystems can ignore this hint.
     (void)posix_fadvise(file.get(), 0, 0, POSIX_FADV_SEQUENTIAL);
-    if (file_size > kMinChunkSize && cpus > 1) {
-        const auto workers = std::min(cpus - 1, hardware_available() ? 2u : 8u);
+    if (cpus > 1) {
+        const auto workers = std::min(cpus - 1, hardware_available() ? 3u : 8u);
         return hash_file_pipeline(file.get(), file_size, workers);
     }
 

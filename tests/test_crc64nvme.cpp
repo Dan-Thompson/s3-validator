@@ -85,21 +85,27 @@ void check_linux_io(const std::vector<std::uint8_t>& data) {
     std::unique_ptr<std::FILE, decltype(&std::fclose)> stream(std::tmpfile(),
                                                            &std::fclose);
     require(stream != nullptr, "temporary truncated input");
-    // Fill and reuse the ring, then test worker cleanup with a size that runs
-    // past EOF after several complete chunks and a partial final chunk.
-    for (unsigned i = 0; i < 2; ++i) {
-        require(std::fwrite(data.data(), 1, data.size(), stream.get()) == data.size(),
-                "write truncated input");
+    // Three uneven ranges force two workers to reuse a buffer. Distinct
+    // boundaries also expose out-of-order results after the pipeline wraps.
+    std::vector<std::uint8_t> contents;
+    contents.reserve(4 * data.size() + 1);
+    for (unsigned i = 0; i < 4; ++i) {
+        contents.insert(contents.end(), data.begin(), data.end());
+        contents.back() = static_cast<std::uint8_t>(i);
     }
-    std::vector<std::uint8_t> contents(data);
-    contents.insert(contents.end(), data.begin(), data.end());
+    contents.push_back(0xff);
+    require(std::fwrite(contents.data(), 1, contents.size(), stream.get()) == contents.size(),
+            "write pipeline input");
     const auto expected = reference_crc(contents.data(), contents.size());
     std::rewind(stream.get());
     require(crc64nvme::hash_file_pipeline(fileno(stream.get()), contents.size(), 2) == expected,
             "ordered pipeline buffers");
     std::rewind(stream.get());
-    require(crc64nvme::hash_file_ranges(fileno(stream.get()), contents.size(), 3) == expected,
-            "parallel file ranges");
+    require(crc64nvme::hash_file_pipeline(fileno(stream.get()), contents.size(), 3) == expected,
+            "deeper pipeline queue");
+    std::rewind(stream.get());
+    require(crc64nvme::hash_file_ranges(fileno(stream.get()), contents.size(), 2) == expected,
+            "reused parallel range buffers");
     std::rewind(stream.get());
     rejected = false;
     try {
