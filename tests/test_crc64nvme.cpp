@@ -71,7 +71,6 @@ void check_large_combinations(std::mt19937_64& random) {
     }
 }
 
-#ifdef __linux__
 void check_linux_io(const std::vector<std::uint8_t>& data) {
     std::uint8_t byte;
     bool rejected = false;
@@ -122,7 +121,6 @@ void check_linux_io(const std::vector<std::uint8_t>& data) {
     }
     require(rejected, "truncated parallel input");
 }
-#endif
 
 } // namespace
 
@@ -173,18 +171,7 @@ int main() {
                     "combined buffers", length, split);
         }
         check_large_combinations(random);
-#ifdef __linux__
         check_linux_io(data);
-#endif
-
-        std::unique_ptr<std::FILE, decltype(&std::fclose)> stream(std::tmpfile(),
-                                                               &std::fclose);
-        require(stream != nullptr, "temporary input stream");
-        require(std::fwrite(sample.data(), 1, sample.size(), stream.get()) == sample.size(),
-                "write input stream");
-        std::rewind(stream.get());
-        require(crc64nvme::hash_stream(stream.get()) == 0xAE8B14860A799888ull, "stream");
-        require(crc64nvme::hash_stream(stream.get()) == 0, "stream at EOF");
 
         std::cout << "CRC64/NVME regression tests passed\n";
         return 0;

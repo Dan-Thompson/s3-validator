@@ -14,6 +14,7 @@ PORTABLE_TEST_BIN := $(BUILD_DIR)/test_crc64nvme_portable
 
 all: $(MULTI_BIN)
 
+# Software-only CRC build; still requires Linux.
 portable: $(PORTABLE_BIN)
 
 $(MULTI_BIN): $(MULTI_SRC) Makefile

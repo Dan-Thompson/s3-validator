@@ -46,16 +46,13 @@ def check_large_inputs(binary, path):
     with path.open("rb") as redirected:
         assert run(binary, stdin=redirected) == expected, "large redirected stdin"
 
-    if sys.platform.startswith("linux") and hasattr(os, "sched_getaffinity"):
-        cpu = min(os.sched_getaffinity(0))
+    cpu = min(os.sched_getaffinity(0))
 
-        def restrict_to_one_cpu():
-            os.sched_setaffinity(0, {cpu})
+    def restrict_to_one_cpu():
+        os.sched_setaffinity(0, {cpu})
 
-        assert run(binary, path, preexec_fn=restrict_to_one_cpu) == expected, \
-            "large file with one available CPU"
-        return True
-    return False
+    assert run(binary, path, preexec_fn=restrict_to_one_cpu) == expected, \
+        "large file with one available CPU"
 
 
 def main():
@@ -72,11 +69,9 @@ def main():
             path.write_bytes(data[:size])
             assert run(binary, path) == expected, ("file", size)
             assert run(binary, input=data[:size]) == expected, ("pipe", size)
-        invalid_paths = [Path(directory) / "missing", Path(directory)]
-        if hasattr(os, "mkfifo"):
-            fifo = Path(directory) / "fifo"
-            os.mkfifo(fifo)
-            invalid_paths.append(fifo)
+        fifo = Path(directory) / "fifo"
+        os.mkfifo(fifo)
+        invalid_paths = [Path(directory) / "missing", Path(directory), fifo]
         for invalid in invalid_paths:
             result = subprocess.run([str(binary), str(invalid)], capture_output=True,
                                     timeout=60)
@@ -85,10 +80,9 @@ def main():
             result = subprocess.run([str(binary)], stdin=unreadable, capture_output=True,
                                     timeout=60)
             assert result.returncode != 0 and not result.stdout, "stdin read error"
-        checked_affinity = check_large_inputs(binary, path)
-    affinity = ", one-CPU affinity" if checked_affinity else ""
+        check_large_inputs(binary, path)
     print(f"CRC64/NVME CLI tests passed ({len(sizes)} file/pipe sizes, "
-          f"large queue wrap and stdin, errors{affinity})")
+          "large queue wrap and stdin, errors, one-CPU affinity)")
 
 
 if __name__ == "__main__":

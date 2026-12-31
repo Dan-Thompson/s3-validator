@@ -1,8 +1,12 @@
-#if defined(__linux__) && !defined(_GNU_SOURCE)
+#ifndef __linux__
+#error "This program requires Linux"
+#endif
+
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
 
-#if !defined(_WIN32) && !defined(_FILE_OFFSET_BITS)
+#ifndef _FILE_OFFSET_BITS
 #define _FILE_OFFSET_BITS 64
 #endif
 
@@ -15,7 +19,6 @@
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
-#include <limits>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -23,7 +26,6 @@
 #include <string>
 #include <thread>
 #include <vector>
-#ifdef __linux__
 #include <cerrno>
 #include <condition_variable>
 #include <fcntl.h>
@@ -32,24 +34,17 @@
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/sysmacros.h>
+#include <sys/types.h>
 #include <system_error>
 #include <unistd.h>
-#endif
-#ifdef _WIN32
-#include <fcntl.h>
-#include <io.h>
-#else
-#include <sys/types.h>
-#endif
 
 #if !defined(CRC64NVME_PORTABLE) && \
     defined(__aarch64__) && \
-    (defined(__APPLE__) || defined(__ARM_FEATURE_CRYPTO) || \
-     (defined(__linux__) && (defined(__GNUC__) || defined(__clang__)))) && \
+    (defined(__ARM_FEATURE_CRYPTO) || defined(__GNUC__) || defined(__clang__)) && \
     (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
 #include <arm_neon.h>
 #define CRC64NVME_ARM_PMULL 1
-#if defined(__linux__) && !defined(__ARM_FEATURE_CRYPTO)
+#ifndef __ARM_FEATURE_CRYPTO
 #include <asm/hwcap.h>
 #include <sys/auxv.h>
 #define CRC64NVME_ARM_RUNTIME 1
@@ -71,11 +66,7 @@ constexpr std::uint64_t kInit = 0xFFFFFFFFFFFFFFFFull;
 constexpr std::uint64_t kXorOut = 0xFFFFFFFFFFFFFFFFull;
 constexpr std::uint64_t kReflectedPoly = 0x9A6C9329AC4BC9B5ull;
 
-#ifdef __linux__
 constexpr std::size_t kReadBufferSize = 256ull << 10; // 256 KiB
-#else
-constexpr std::size_t kReadBufferSize = 1ull << 20; // 1 MiB
-#endif
 constexpr std::size_t kMinChunkSize   = 4ull << 20; // 4 MiB
 
 // Each slice advances a byte by one more position in the CRC. Keeping these
@@ -331,22 +322,6 @@ std::string s3_base64(std::uint64_t crc) {
     return base64_encode(bytes.data(), bytes.size());
 }
 
-std::uint64_t hash_stream(std::FILE* in) {
-    Hasher hasher;
-    std::vector<char> buffer(kReadBufferSize);
-
-    // Bulk reads for the buffered FILE interface used on other platforms.
-    while (const auto count = std::fread(buffer.data(), 1, buffer.size(), in)) {
-        hasher.update(buffer.data(), count);
-    }
-
-    if (std::ferror(in)) {
-        throw std::runtime_error("Failed while reading input stream");
-    }
-
-    return hasher.digest();
-}
-
 // Polynomial multiplication in reflected bit order; bit 63 represents one.
 constexpr std::uint64_t multiply_mod(std::uint64_t a, std::uint64_t b) {
     std::uint64_t result = 0;
@@ -394,8 +369,6 @@ std::uint64_t combine(std::uint64_t crc1, std::uint64_t crc2, std::uint64_t len2
 
     return crc1 ^ crc2;
 }
-
-#ifdef __linux__
 
 constexpr std::size_t kRangeBufferSize = 128ull << 10; // 128 KiB per reader
 
@@ -716,135 +689,6 @@ std::uint64_t hash_file_parallel(const std::string& path) {
     return hasher.digest();
 }
 
-#else
-
-std::uint64_t hash_file_range(std::FILE* in,
-                              std::vector<char>& buffer,
-                              std::uint64_t offset,
-                              std::uint64_t length,
-                              const std::atomic<bool>& cancelled) {
-#ifdef _WIN32
-    using FileOffset = __int64;
-#else
-    using FileOffset = off_t;
-#endif
-    if (offset > static_cast<std::uint64_t>(std::numeric_limits<FileOffset>::max())) {
-        throw std::runtime_error("File offset is too large for this platform");
-    }
-
-#ifdef _WIN32
-    const int seek_result = _fseeki64(in, static_cast<FileOffset>(offset), SEEK_SET);
-#else
-    const int seek_result = fseeko(in, static_cast<FileOffset>(offset), SEEK_SET);
-#endif
-    if (seek_result != 0) {
-        throw std::runtime_error("Failed to seek in input file");
-    }
-
-    Hasher hasher;
-    std::uint64_t remaining = length;
-
-    while (remaining > 0) {
-        if (cancelled.load(std::memory_order_relaxed)) {
-            return 0;
-        }
-        const std::size_t want = static_cast<std::size_t>(
-            std::min<std::uint64_t>(remaining, buffer.size())
-        );
-        const auto got = std::fread(buffer.data(), 1, want, in);
-        if (std::ferror(in) || got != want) {
-            throw std::runtime_error("Unexpected end of file while reading input file");
-        }
-        hasher.update(buffer.data(), static_cast<std::size_t>(got));
-        remaining -= static_cast<std::uint64_t>(got);
-    }
-
-    return hasher.digest();
-}
-
-std::uint64_t hash_file_parallel(const std::string& path) {
-    const std::uint64_t file_size =
-        static_cast<std::uint64_t>(std::filesystem::file_size(path));
-
-    if (file_size == 0) {
-        return 0;
-    }
-
-    unsigned workers = std::thread::hardware_concurrency();
-    if (workers == 0) {
-        workers = 1;
-    }
-
-    const auto max_workers = file_size / kMinChunkSize +
-                            (file_size % kMinChunkSize != 0);
-    workers = static_cast<unsigned>(std::min<std::uint64_t>(workers, max_workers));
-
-    // One contiguous range per worker keeps reads sequential within each file
-    // handle and bounds bookkeeping by CPU count, even for very large files.
-    const auto range_size = file_size / workers;
-    const auto extra = file_size % workers;
-    std::vector<std::uint64_t> range_crcs(workers);
-    std::atomic<bool> cancelled{false};
-
-    std::exception_ptr first_error;
-    std::mutex error_mutex;
-
-    auto worker = [&](unsigned index) {
-        try {
-            std::unique_ptr<std::FILE, decltype(&std::fclose)> in(
-                std::fopen(path.c_str(), "rb"), &std::fclose);
-            if (!in) {
-                throw std::runtime_error("Could not open file: " + path);
-            }
-
-            const auto offset = index * range_size + std::min<std::uint64_t>(index, extra);
-            const auto length = range_size + (index < extra);
-            std::vector<char> buffer(static_cast<std::size_t>(
-                std::min<std::uint64_t>(kReadBufferSize, length)));
-            range_crcs[index] = hash_file_range(in.get(), buffer, offset, length, cancelled);
-        } catch (...) {
-            cancelled.store(true, std::memory_order_relaxed);
-            std::lock_guard<std::mutex> lock(error_mutex);
-            if (!first_error) {
-                first_error = std::current_exception();
-            }
-        }
-    };
-
-    std::vector<std::thread> threads;
-    threads.reserve(workers - 1);
-    try {
-        for (unsigned i = 1; i < workers; ++i) {
-            threads.emplace_back(worker, i);
-        }
-    } catch (...) {
-        cancelled.store(true, std::memory_order_relaxed);
-        for (auto& t : threads) {
-            t.join();
-        }
-        throw;
-    }
-    // The caller is a worker too; small files need no thread creation.
-    worker(0);
-
-    for (auto& t : threads) {
-        t.join();
-    }
-
-    if (first_error) {
-        std::rethrow_exception(first_error);
-    }
-
-    std::uint64_t crc = range_crcs[0];
-    for (unsigned i = 1; i < workers; ++i) {
-        crc = combine(crc, range_crcs[i], range_size + (i < extra));
-    }
-
-    return crc;
-}
-
-#endif
-
 bool self_test() {
     const std::string sample = "123456789";
 
@@ -890,14 +734,7 @@ int main(int argc, char** argv) {
         std::uint64_t crc = 0;
 
         if (argc == 1) {
-#ifdef _WIN32
-            _setmode(_fileno(stdin), _O_BINARY);
-#endif
-#ifdef __linux__
             crc = crc64nvme::hash_fd(STDIN_FILENO);
-#else
-            crc = crc64nvme::hash_stream(stdin);
-#endif
         } else if (argc == 2) {
             crc = crc64nvme::hash_file_parallel(argv[1]);
         } else {
