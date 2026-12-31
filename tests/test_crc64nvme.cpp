@@ -1,8 +1,14 @@
-#define CRC64NVME_NO_MAIN
-#include "../crc64nvme_s3-multicore.cpp"
+#include "../crc64nvme.h"
+#include "../linux_io.h"
 
+#include <algorithm>
+#include <cstdio>
+#include <iostream>
 #include <memory>
 #include <random>
+#include <stdexcept>
+#include <system_error>
+#include <vector>
 
 namespace {
 
@@ -72,6 +78,11 @@ void check_large_combinations(std::mt19937_64& random) {
 }
 
 void check_linux_io(const std::vector<std::uint8_t>& data) {
+    const auto chunk = crc64nvme::kMinChunkSize;
+    require(crc64nvme::workers_for(0, chunk, 64) == 0, "no empty-file workers");
+    require(crc64nvme::workers_for(2 * chunk + 1, chunk, 64) == 3, "partial final chunk");
+    require(crc64nvme::workers_for(128 * chunk, chunk, 64) == 64, "use full CPU budget");
+
     std::uint8_t byte;
     bool rejected = false;
     try {
@@ -81,8 +92,7 @@ void check_linux_io(const std::vector<std::uint8_t>& data) {
     }
     require(rejected, "invalid input descriptor");
 
-    std::unique_ptr<std::FILE, decltype(&std::fclose)> stream(std::tmpfile(),
-                                                           &std::fclose);
+    std::unique_ptr<std::FILE, int (*)(std::FILE*)> stream(std::tmpfile(), &std::fclose);
     require(stream != nullptr, "temporary truncated input");
     // Three uneven ranges force two workers to reuse a buffer. Distinct
     // boundaries also expose out-of-order results after the pipeline wraps.
@@ -97,10 +107,10 @@ void check_linux_io(const std::vector<std::uint8_t>& data) {
             "write pipeline input");
     const auto expected = reference_crc(contents.data(), contents.size());
     std::rewind(stream.get());
-    require(crc64nvme::hash_file_pipeline(fileno(stream.get()), contents.size(), 2) == expected,
+    require(crc64nvme::hash_file_pipeline(fileno(stream.get()), contents.size(), 2, 1 << 20) == expected,
             "ordered pipeline buffers");
     std::rewind(stream.get());
-    require(crc64nvme::hash_file_pipeline(fileno(stream.get()), contents.size(), 3) == expected,
+    require(crc64nvme::hash_file_pipeline(fileno(stream.get()), contents.size(), 3, 512 << 10) == expected,
             "deeper pipeline queue");
     std::rewind(stream.get());
     require(crc64nvme::hash_file_ranges(fileno(stream.get()), contents.size(), 2) == expected,
@@ -108,7 +118,7 @@ void check_linux_io(const std::vector<std::uint8_t>& data) {
     std::rewind(stream.get());
     rejected = false;
     try {
-        crc64nvme::hash_file_pipeline(fileno(stream.get()), 12ull << 20, 2);
+        crc64nvme::hash_file_pipeline(fileno(stream.get()), 12ull << 20, 2, 1 << 20);
     } catch (const std::runtime_error&) {
         rejected = true;
     }

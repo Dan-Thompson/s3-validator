@@ -42,6 +42,11 @@ def check_large_inputs(binary, path):
     expected = b"7jm0yIraBvY=\n"
     path.write_bytes(data)
     assert run(binary, path) == expected, "large file queue wrap"
+    for mode in ("auto", "sequential", "parallel"):
+        assert run(binary, "--mode", mode, path) == expected, mode
+    for args in (("--mode",), ("--mode", "parallel"), ("--mode", "invalid", path)):
+        result = subprocess.run([str(binary), *args], capture_output=True, timeout=60)
+        assert result.returncode == 2 and not result.stdout and b"Usage:" in result.stderr, args
     assert run(binary, input=data) == expected, "large pipe"
     with path.open("rb") as redirected:
         assert run(binary, stdin=redirected) == expected, "large redirected stdin"
